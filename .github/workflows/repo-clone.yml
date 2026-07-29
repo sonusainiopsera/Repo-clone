@@ -1,0 +1,250 @@
+name: Provision GitHub Repository
+
+on:
+  workflow_dispatch:
+    inputs:
+      org:
+        description: GitHub Organization
+        required: true
+        default: prasannnaorg
+
+      repo_name:
+        description: New Repository Name
+        required: true
+        default: my-new-repo
+
+      description:
+        description: Repository Description
+        required: true
+        default: Repo description
+
+      private:
+        description: Private Repository
+        required: true
+        default: "false"
+
+      template_repo:
+        description: Template Repository
+        required: true
+        default: gradlehelloworld
+
+jobs:
+  create-repo:
+    runs-on: ubuntu-latest
+
+    env:
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+      ORG: ${{ github.event.inputs.org }}
+      REPO_NAME: ${{ github.event.inputs.repo_name }}
+      DESCRIPTION: ${{ github.event.inputs.description }}
+      PRIVATE: ${{ github.event.inputs.private }}
+      TEMPLATE_REPO: ${{ github.event.inputs.template_repo }}
+
+      GENERATION_WAIT_SECONDS: "10"
+      DEFAULT_BRANCH: "prod"
+
+      PROTECTED_BRANCHES: '["prod","main","qa"]'
+      BRANCHES_TO_DELETE: '["master","demo1"]'
+
+      ADMIN_TEAM: "team-pras"
+
+      ENVIRONMENT_NAME: "prod"
+
+      REQUIRED_CONTEXTS: '["ci/build"]'
+
+    steps:
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      ###################################################
+      # 1. Generate Repo from Template
+      ###################################################
+      - name: Create Repository from Template
+        run: |
+          echo "Creating repo..."
+
+          gh api \
+            -X POST \
+            repos/${ORG}/${TEMPLATE_REPO}/generate \
+            -f owner="${ORG}" \
+            -f name="${REPO_NAME}" \
+            -f description="${DESCRIPTION}" \
+            -f private=${PRIVATE} \
+            -f include_all_branches=false
+
+      ###################################################
+      # 2. Wait
+      ###################################################
+      - name: Wait for Generation
+        run: sleep ${GENERATION_WAIT_SECONDS}
+
+      ###################################################
+      # 3. Grant Team Admin Access
+      ###################################################
+      - name: Add Admin Team
+        run: |
+          echo "Granting admin permissions..."
+
+          gh api \
+            -X PUT \
+            orgs/${ORG}/teams/${ADMIN_TEAM}/repos/${ORG}/${REPO_NAME} \
+            -f permission=admin
+
+      ###################################################
+      # 4. Determine Current Default Branch
+      ###################################################
+      - name: Get Current Default Branch
+        id: repo
+        run: |
+          DEFAULT=$(gh repo view ${ORG}/${REPO_NAME} --json defaultBranchRef -q '.defaultBranchRef.name')
+
+          echo "CURRENT_DEFAULT_BRANCH=$DEFAULT" >> $GITHUB_ENV
+
+          echo "Current default branch: $DEFAULT"
+
+      ###################################################
+      # 5. Create Missing Protected Branches
+      ###################################################
+      - name: Create Missing Branches
+        run: |
+
+          BASE_SHA=$(gh api repos/${ORG}/${REPO_NAME}/git/ref/heads/${CURRENT_DEFAULT_BRANCH} \
+            --jq '.object.sha')
+
+          for BRANCH in $(echo $PROTECTED_BRANCHES | jq -r '.[]')
+          do
+            echo "Checking branch $BRANCH"
+
+            if gh api repos/${ORG}/${REPO_NAME}/branches/${BRANCH} >/dev/null 2>&1
+            then
+              echo "$BRANCH already exists"
+            else
+              echo "Creating $BRANCH"
+
+              gh api \
+                -X POST \
+                repos/${ORG}/${REPO_NAME}/git/refs \
+                -f ref="refs/heads/${BRANCH}" \
+                -f sha="${BASE_SHA}"
+            fi
+          done
+
+      ###################################################
+      # 6. Set Default Branch
+      ###################################################
+      - name: Set Default Branch
+        run: |
+          gh api \
+            -X PATCH \
+            repos/${ORG}/${REPO_NAME} \
+            -f default_branch=${DEFAULT_BRANCH}
+
+      ###################################################
+      # 7. Delete Unwanted Branches
+      ###################################################
+      - name: Delete Branches
+        run: |
+
+          for BRANCH in $(echo $BRANCHES_TO_DELETE | jq -r '.[]')
+          do
+
+            if gh api repos/${ORG}/${REPO_NAME}/branches/${BRANCH} >/dev/null 2>&1
+            then
+              echo "Deleting $BRANCH"
+
+              gh api \
+                -X DELETE \
+                repos/${ORG}/${REPO_NAME}/git/refs/heads/${BRANCH}
+            else
+              echo "$BRANCH does not exist"
+            fi
+
+          done
+
+      ###################################################
+      # 8. Apply Branch Protection
+      ###################################################
+      - name: Apply Branch Protection
+        run: |
+
+          CONTEXTS=$(echo "$REQUIRED_CONTEXTS")
+
+          for BRANCH in $(echo $PROTECTED_BRANCHES | jq -r '.[]')
+          do
+
+            echo "Applying protection on $BRANCH"
+
+            gh api \
+              -X PUT \
+              repos/${ORG}/${REPO_NAME}/branches/${BRANCH}/protection \
+              -H "Accept: application/vnd.github+json" \
+              --input - <<EOF
+{
+  "required_status_checks": {
+    "strict": true,
+    "contexts": ${CONTEXTS}
+  },
+  "enforce_admins": true,
+  "required_pull_request_reviews": {
+    "dismiss_stale_reviews": true,
+    "require_code_owner_reviews": true,
+    "required_approving_review_count": 2
+  },
+  "restrictions": {
+    "users": [],
+    "teams": ["${ADMIN_TEAM}"],
+    "apps": []
+  },
+  "required_linear_history": true,
+  "allow_force_pushes": false,
+  "allow_deletions": false,
+  "required_conversation_resolution": true
+}
+EOF
+
+          done
+
+      ###################################################
+      # 9. Create Environment
+      ###################################################
+      - name: Create Actions Environment
+        run: |
+          gh api \
+            -X PUT \
+            repos/${ORG}/${REPO_NAME}/environments/${ENVIRONMENT_NAME}
+
+      ###################################################
+      # 10. Create Environment Variables
+      ###################################################
+      - name: Create Environment Variables
+        env:
+          VAR_NAME: PROD_CHANGE_REQUEST_NUMBER
+          VAR_VALUE: CHGXXX
+        run: |
+
+          PUB_KEY=$(gh api \
+            repos/${ORG}/${REPO_NAME}/environments/${ENVIRONMENT_NAME}/variables \
+            2>/dev/null || true)
+
+          gh api \
+            -X POST \
+            repos/${ORG}/${REPO_NAME}/environments/${ENVIRONMENT_NAME}/variables \
+            -f name="${VAR_NAME}" \
+            -f value="${VAR_VALUE}" || true
+
+      ###################################################
+      # 11. Summary
+      ###################################################
+      - name: Summary
+        run: |
+          echo "=================================="
+          echo "Repository Provisioning Complete"
+          echo "=================================="
+          echo "Organization : ${ORG}"
+          echo "Repository   : ${REPO_NAME}"
+          echo "Template     : ${TEMPLATE_REPO}"
+          echo "Default      : ${DEFAULT_BRANCH}"
+          echo "Team Admin   : ${ADMIN_TEAM}"
+          echo "Environment  : ${ENVIRONMENT_NAME}"
+          echo "Protected    : ${PROTECTED_BRANCHES}"
+          echo "=================================="
